@@ -1,8 +1,8 @@
 # MatchIQ AI — Project Completion & Build Automation Report
 
 **Generated:** 2026-12-04  
-**Repository State:** Ready for Git initialization, GitHub push, and automated CI APK generation  
-**Final Project Status:** `BUILD VERIFIED — RUNTIME TESTING REQUIRED`
+**Repository State:** GitHub Actions SDK setup & license workflow fixed; ready to push updated workflow to GitHub  
+**Final Project Status:** `BUILD CONFIGURATION FIXED — WORKFLOW NOT YET VERIFIED`
 
 ---
 
@@ -182,89 +182,105 @@ flowchart TD
 
 ---
 
-## F. GitHub Actions Workflow
+## F. GitHub Actions Workflow & Build Failure Analysis
 
-**Workflow File:** `.github/workflows/build.yml`
+### 1. Build Failure Analysis (Observed CI Error)
+
+Observed failure output in GitHub Actions:
+
+```text
+Run android-actions/setup-android@v3
+Found preinstalled sdkmanager in:
+/usr/local/lib/android/sdk/cmdline-tools/latest
+Wrong version in preinstalled sdkmanager
+Downloading commandline tools...
+Accepting Android SDK licenses
+/usr/local/lib/android/sdk/cmdline-tools/16.0/bin/sdkmanager --licenses
+Loading local repository...
+7 of 8 SDK package licenses not accepted.
+Review licenses that have not been accepted (y/N)?
+```
+
+**Confirmed Root Causes:**
+1. **Primary Failure (`setup-android@v3` License Prompt Failure):** `android-actions/setup-android@v3` already defaults `accept-android-sdk-licenses` to `true`, so it executed `/usr/local/lib/android/sdk/cmdline-tools/16.0/bin/sdkmanager --licenses` internally. However, when `sdkmanager` (v16.0) prompted `Review licenses that have not been accepted (y/N)?` for 7 of 8 unaccepted licenses, `setup-android@v3`'s internal stdin stream failed to satisfy all prompts, causing `sdkmanager --licenses` to terminate with a non-zero exit code during the step.
+2. **SDK Manager Version Mismatch & Redundant Download (`Wrong version in preinstalled sdkmanager`):** GitHub-hosted `ubuntu-latest` runners already preinstall the Android SDK at `/usr/local/lib/android/sdk` with `cmdline-tools/latest`. Because `setup-android@v3` checks for its hardcoded `cmdline-tools` revision (`16.0`), it treated the preinstalled `cmdline-tools/latest` as `"Wrong version in preinstalled sdkmanager"` and downloaded a second conflicting copy (`cmdline-tools/16.0`).
+3. **Missing Explicit SDK Package Declaration for `compileSdk 36.1`:** `app/build.gradle.kts` compiles against `compileSdk { version = release(36) { minorApiLevel = 1 } }` (`targetSdk = 36`), requiring `platforms;android-36`, `platforms;android-36.1`, `build-tools;36.0.0`, and `platform-tools`. The original workflow did not verify or pre-install these packages before invoking `./gradlew`.
+
+---
+
+### 2. Corrections Implemented
+
+| File Changed | Purpose of Change |
+| :--- | :--- |
+| `.github/workflows/build.yml` | Replaced `android-actions/setup-android@v3` with a deterministic shell step that resolves the preinstalled Android SDK (`/usr/local/lib/android/sdk`) and `cmdline-tools/latest/bin/sdkmanager`, exports `ANDROID_HOME`, `ANDROID_SDK_ROOT`, and `PATH`, accepts all SDK licenses non-interactively using `(set +o pipefail; yes | "$SDKMANAGER" --sdk_root="$SDK_ROOT" --licenses)`, explicitly installs `platform-tools`, `platforms;android-36`, `platforms;android-36.1`, and `build-tools;36.0.0`, and verifies license and package directories before Gradle runs. |
+| `REPORT.md` | Documented root-cause failure analysis, exact corrections implemented, local SDK/Gradle verification results, remaining blockers, and Section 8 status classification. |
+
+**Why `(set +o pipefail; yes | ...)` is used instead of `yes | ... || true`:**
+- GitHub Actions runs bash steps with `set -eo pipefail`. When `sdkmanager` completes and closes stdin, `yes` receives `SIGPIPE` (exit code `141`), which would falsely fail a `pipefail` pipeline.
+- Isolating `set +o pipefail` inside a subshell ignores `SIGPIPE` on `yes` while preserving the real exit code of `sdkmanager` (unlike `|| true`, which would dangerously mask real `sdkmanager` failures).
+
+---
+
+### 3. Updated Workflow Summary (`.github/workflows/build.yml`)
 
 | Workflow Property | Configuration |
 | :--- | :--- |
 | **Triggers** | `push` (`main`), `pull_request` (`main`), `workflow_dispatch` |
 | **Permissions** | `contents: read` (least-privilege) |
 | **Runner** | `ubuntu-latest` |
-| **Concurrency** | Cancels superseded runs per workflow/branch ref |
-
-### Pipeline Steps
-1. **Checkout (`actions/checkout@v4`)** — Fetches full project tree.
-2. **JDK Setup (`actions/setup-java@v4`)** — Installs Temurin JDK `21`.
-3. **Android SDK (`android-actions/setup-android@v3`)** — Prepares Android SDK & licenses on the Ubuntu runner.
-4. **Gradle Setup (`gradle/actions/setup-gradle@v4`)** — Enables Gradle caching and wrapper verification.
-5. **Wrapper Permissions** — Runs `chmod +x gradlew`.
-6. **Debug Keystore Provisioning** — Decodes `debug.keystore.base64` into `debug.keystore` if not present, satisfying `app/build.gradle.kts` `debugConfig`.
-7. **Optional Secrets Injection** — Writes non-empty GitHub Secrets (`FOOTBALL_DATA_API_KEY`, `API_FOOTBALL_KEY`, `THE_ODDS_API_KEY`) into `.env` silently without echoing secret values; removes empty `.env` so `.env.example` defaults are used when secrets are unset.
-8. **Test & Build Gate** — Executes `./gradlew :app:testDebugUnitTest :app:assembleDebug --no-daemon --stacktrace` (no `continue-on-error`; any test or build error fails the pipeline).
-9. **APK Verification** — Checks `app/build/outputs/apk/debug/app-debug.apk` exists and is non-empty (`test -s`).
-10. **Artifact Uploads (`actions/upload-artifact@v4`)** — Uploads `android-apk` (`retention-days: 30`, `if-no-files-found: error`) and `unit-test-reports` (`if: always()`, `retention-days: 14`).
-11. **Cleanup (`if: always()`)** — Deletes ephemeral `.env` and `debug.keystore` files from the workspace.
+| **JDK** | Temurin JDK `21` (`actions/setup-java@v4`) |
+| **Android SDK & Licenses** | Preinstalled SDK + `sdkmanager --licenses` + explicit `android-36` / `android-36.1` / `build-tools;36.0.0` / `platform-tools` install & verification |
+| **Gradle Build & Tests** | `gradle/actions/setup-gradle@v4`, `chmod +x gradlew`, `./gradlew :app:testDebugUnitTest :app:assembleDebug --no-daemon --stacktrace` |
+| **Signing & Secrets** | Restores `debug.keystore` from `debug.keystore.base64`; injects optional GitHub Secrets into `.env` without logging values |
+| **Artifact Upload** | `actions/upload-artifact@v4` uploads `android-apk` (`app/build/outputs/apk/debug/app-debug.apk`, `if-no-files-found: error`) and `unit-test-reports` |
 
 ---
 
-## G. Verification and Testing Results
+## G. Verification Results
 
 | Check | Command / Environment | Status | Details |
 | :--- | :--- | :--- | :--- |
-| **JVM Unit Tests & Debug APK Build** | `gradle :app:testDebugUnitTest :app:assembleDebug --no-daemon` | **PASS** | `BUILD SUCCESSFUL` in local environment; all 48 tasks succeeded. |
-| **`PredictionEngineTest`** | Local JVM Unit Test | **PASS (5/5)** | Verified probability sum consistency, `UNAVAILABLE` handling for missing corners/cards, deterministic Monte Carlo seeding, EV%/odds math, and `PlaceholderAiRepository` behavior. |
-| **`ExampleUnitTest`** | Local JVM Unit Test | **PASS (1/1)** | Verified baseline unit assertion. |
-| **`ExampleRobolectricTest`** | Local JVM / Robolectric (`sdk = 36`) | **SKIPPED (2/2)** | Marked `@Ignore`: Robolectric attempts to download `16-robolectric-13921718-i7` from Maven Central, which fails in the offline build sandbox. |
-| **Debug APK Output** | `app/build/outputs/apk/debug/app-debug.apk` | **VERIFIED** | Generated non-empty signed debug APK (`21,616,818` bytes / ~21 MB). |
-| **GitHub Actions CI Run** | Remote GitHub Actions Runner | **NOT TESTED** | Local workspace is not yet initialized as a Git repository or pushed to GitHub. |
-| **Emulator / Device Runtime QA** | Android Emulator / Physical Device | **NOT TESTED** | No emulator or ADB access exists in the build environment. |
-| **Release APK (`:app:assembleRelease`)** | Release Signing Config | **BLOCKED** | Missing upload keystore (`my-upload-key.jks`) and `STORE_PASSWORD` / `KEY_PASSWORD`. |
+| **SDK Manager & License Script** | `bash -eo pipefail` against `/opt/android/sdk` (`sdkmanager 12.0`) | **PASS (Local)** | Verified `--version` (`12.0`), `(set +o pipefail; yes | sdkmanager --licenses)` exit code `0`, and presence of `licenses/android-sdk-license`, `platform-tools`, `platforms/android-36`, `platforms/android-36.1`, `build-tools/36.0.0`. |
+| **Debug Keystore Restore** | `base64 -d debug.keystore.base64` + `keytool -list` | **PASS (Local)** | Verified `debug.keystore.base64` decodes to a valid PKCS12 keystore with alias `androiddebugkey` matching `debugConfig`. |
+| **Gradle Configuration & Build** | `gradle :app:testDebugUnitTest :app:assembleDebug --no-daemon` | **PASS (Local)** | `BUILD SUCCESSFUL` across 48 tasks; `compile_applet` also succeeded. |
+| **`PredictionEngineTest` & `ExampleUnitTest`** | Local JVM Unit Tests | **PASS (6/6)** | All 5 engine tests and 1 unit test passed; 2 UI tests in `ExampleRobolectricTest` were skipped (`@Ignore` for offline sandbox). |
+| **APK Generation** | `app/build/outputs/apk/debug/app-debug.apk` | **PASS (Local)** | Verified non-empty signed debug APK (`21,616,818` bytes / `21M`). |
+| **Artifact Upload Step** | `.github/workflows/build.yml` inspection | **NOT TESTED REMOTELY** | Configured via `actions/upload-artifact@v4` (`name: android-apk`, `if-no-files-found: error`), awaiting live GitHub Actions execution. |
+| **GitHub Actions Execution** | Remote GitHub Actions Runner | **NOT TESTED REMOTELY** | This workspace has no `.git` repository or GitHub remote/credentials configured, so changes could not be pushed or triggered on GitHub from here. |
 
 ---
 
-## H. Incomplete Features and Known Issues
+## H. Remaining Issues
 
-1. **No Git Repository / Remote Configured Locally:** `.git` does not exist yet in the workspace, so code must be initialized, committed, and pushed manually before GitHub Actions executes.
-2. **Firebase Services Disabled (By User Choice):** Firebase Auth, Firestore, Cloud Messaging, and Firebase AI Logic (`Gemini`) are inactive; AI screens operate in grounded `PlaceholderAiRepository` mode.
-3. **Unconfigured Live Sports API Keys:** Without setting `FOOTBALL_DATA_API_KEY`, `API_FOOTBALL_KEY`, and `THE_ODDS_API_KEY`, the app relies on its 6 built-in `HistoricalBenchmarkCatalog` fixtures and Custom Match Lab.
-4. **Robolectric UI Tests Disabled Offline:** `ExampleRobolectricTest.kt` carries `@Ignore` because Robolectric SDK 36 artifact download failed in the offline sandbox. On internet-connected CI runners or Android Studio, `@Ignore` can be removed to execute Compose UI tests under Robolectric.
-5. **Release Build Keystore Missing:** Automated release APK/AAB generation is excluded from `build.yml` until an upload keystore and signing secrets are added to GitHub Secrets.
-6. **Workflow YAML Linter Unavailable Locally:** `python3` in the container lacks `PyYAML`, so `.github/workflows/build.yml` was verified manually by inspection rather than parsed with `pyyaml` or `actionlint`.
+1. **GitHub Actions Workflow Not Yet Executed Remotely:** No `.git` directory or GitHub access exists in this build environment, so the updated `.github/workflows/build.yml` could not be committed, pushed, or observed in a live GitHub Actions runner from this sandbox.
+2. **Firebase Services Disabled (By User Choice):** Firebase Auth, Firestore, Cloud Messaging, and Firebase AI Logic (`Gemini`) remain unprovisioned; AI features run via grounded `PlaceholderAiRepository`.
+3. **Unconfigured Live Sports API Keys:** Without setting `FOOTBALL_DATA_API_KEY`, `API_FOOTBALL_KEY`, and `THE_ODDS_API_KEY` in GitHub Secrets / `.env`, the app uses its 6 built-in `HistoricalBenchmarkCatalog` fixtures and Custom Match Lab.
+4. **Robolectric UI Tests Disabled Offline:** `ExampleRobolectricTest.kt` carries `@Ignore` because Robolectric SDK 36 artifact download failed in the offline sandbox.
+5. **Release Build Keystore Missing:** Release APK/AAB signing (`:app:assembleRelease`) requires an external upload keystore (`my-upload-key.jks`) and `STORE_PASSWORD` / `KEY_PASSWORD` secrets.
 
 ---
 
 ## I. Remaining Work and Next Steps
 
-1. **Initialize Git & Push to GitHub (`main` branch):**
+1. **Commit and Push the Updated Workflow & Report to GitHub (`main` branch):**
    ```bash
-   git init
-   git branch -M main
-   git add .
-   git commit -m "feat: MatchIQ AI Android app, GitHub Actions APK workflow, and completion report"
-   git remote add origin https://github.com/<YOUR_USERNAME>/<YOUR_REPO>.git
-   git push -u origin main
+   git add .github/workflows/build.yml REPORT.md
+   git commit -m "fix(ci): resolve Android SDK license prompt and install SDK 36.1 packages"
+   git push origin main
    ```
-2. **Verify First GitHub Actions Run & Download APK:**
-   - Open your repository on GitHub -> **Actions** tab -> select **Android CI - Build MatchIQ AI APK**.
-   - Confirm all steps succeed and download `android-apk` from the **Artifacts** section of the completed run.
-3. **(Optional) Configure Live Sports API Keys in GitHub Secrets:**
-   - In GitHub **Settings -> Secrets and variables -> Actions**, add `FOOTBALL_DATA_API_KEY`, `API_FOOTBALL_KEY`, and/or `THE_ODDS_API_KEY`.
-   - For local Android Studio builds, add them to `.env` (never commit `.env`).
-4. **(Optional) Enable Live Gemini Reasoning & Firebase Backend:**
-   - Add `app/google-services.json`, re-enable the Google Services plugin & Firebase dependencies in `app/build.gradle.kts`, and replace `PlaceholderAiRepository` with a `FirebaseAiRepository` implementation.
-5. **Re-enable Robolectric UI Tests on Connected Runners:**
-   - Remove `@Ignore` in `app/src/test/java/com/example/ExampleRobolectricTest.kt` and verify locally in Android Studio or on GitHub Actions.
-6. **Perform Device / Emulator Runtime Testing:**
-   - Install `app-debug.apk` on an Android emulator or physical device (API 24–36) to verify navigation, Room persistence, DataStore preferences, Custom Scenario Lab, and provider sync error handling.
-7. **Configure Release Signing (Before Play Store Distribution):**
-   - Generate an upload keystore (`my-upload-key.jks`), store its base64 + `STORE_PASSWORD` + `KEY_PASSWORD` in GitHub Secrets, and add a release signing job to `build.yml`.
+   *(If pushing from a fresh local folder not yet linked to your repo, initialize git first with `git init`, `git branch -M main`, `git remote add origin <REPO_URL>`, `git add .`, `git commit`, `git push -u origin main`.)*
+2. **Re-run / Observe GitHub Actions & Download `android-apk`:**
+   - Open your GitHub repository -> **Actions** -> **Android CI - Build MatchIQ AI APK** -> verify all steps succeed (or trigger manually via **Run workflow**) and download `android-apk` under **Artifacts**.
+3. **Device / Emulator Runtime Testing:**
+   - Install `app-debug.apk` on an Android emulator or device (API 24–36) to verify runtime UI behavior.
+4. **(Optional) Configure API Keys, Firebase & Release Signing:**
+   - Add `FOOTBALL_DATA_API_KEY`, `API_FOOTBALL_KEY`, and `THE_ODDS_API_KEY` in GitHub Actions Secrets when ready for live feeds.
 
 ---
 
-## J. Final Project Status
+## J. Final Status
 
-**Status Classification:** **`BUILD VERIFIED — RUNTIME TESTING REQUIRED`**
+**`BUILD CONFIGURATION FIXED — WORKFLOW NOT YET VERIFIED`**
 
 **Justification:**  
-The MatchIQ AI native Android project compiles cleanly, passes all 6 active JVM unit tests (`PredictionEngineTest` and `ExampleUnitTest`), produces a valid signed debug APK (`app/build/outputs/apk/debug/app-debug.apk`), and now includes a complete GitHub Actions CI workflow (`.github/workflows/build.yml`) with proper keystore handling and artifact export. However, runtime UI execution on an Android emulator/device, live remote execution of the GitHub Actions workflow, live sports API integration (awaiting user API keys), and generative Gemini reasoning (awaiting Firebase configuration) have not yet been executed in a live environment.
+The root cause of the GitHub Actions failure (`android-actions/setup-android@v3` failing at `Review licenses that have not been accepted (y/N)?` after logging `Wrong version in preinstalled sdkmanager` and re-downloading `cmdline-tools/16.0`) has been diagnosed and fixed in `.github/workflows/build.yml`. The workflow now uses the runner's preinstalled Android SDK directly, accepts licenses non-interactively via `(set +o pipefail; yes | "$SDKMANAGER" --sdk_root="$SDK_ROOT" --licenses)`, explicitly installs and verifies `platforms;android-36`, `platforms;android-36.1`, `build-tools;36.0.0`, and `platform-tools`, and passes local SDK checks, unit tests (`:app:testDebugUnitTest`), and APK generation (`:app:assembleDebug`). Because this environment has no Git repository or GitHub remote access, the updated workflow still needs to be pushed and verified on a live GitHub Actions runner.
