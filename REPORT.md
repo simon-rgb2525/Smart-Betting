@@ -202,9 +202,9 @@ Review licenses that have not been accepted (y/N)?
 ```
 
 **Confirmed Root Causes:**
-1. **Missing `gradlew` on GitHub Checkout / Path Mismatch (`chmod: cannot access 'gradlew': No such file or directory`):** In the local workspace, `gradlew`, `gradle/wrapper/gradle-wrapper.properties`, and `gradle/wrapper/gradle-wrapper.jar` exist at the root (`.`), while `gradlew.bat` was missing until regenerated (`gradle wrapper --gradle-version 9.3.1 --distribution-type bin`). On GitHub Actions, `chmod +x gradlew` fails when the Android project was pushed inside a subdirectory (while the workflow assumed `.`) or when `gradlew` / `gradle/wrapper/*` were omitted from the GitHub upload/commit.
-2. **Previous `setup-android@v3` License Prompt Failure:** `android-actions/setup-android@v3` defaults `accept-android-sdk-licenses` to `true`, but failed internally at `Review licenses that have not been accepted (y/N)?` for 7 of 8 unaccepted licenses after logging `Wrong version in preinstalled sdkmanager` and downloading a redundant `cmdline-tools/16.0` copy.
-3. **Missing Explicit SDK Package Declaration for `compileSdk 36.1`:** `app/build.gradle.kts` compiles against `compileSdk { version = release(36) { minorApiLevel = 1 } }` (`targetSdk = 36`), requiring `platforms;android-36`, `platforms;android-36.1`, `build-tools;36.0.0`, and `platform-tools` before Gradle runs.
+1. **Missing `debug.keystore` / `debug.keystore.base64` on GitHub Checkout:** `app/build.gradle.kts` configures `signingConfigs.debugConfig` pointing to `${rootDir}/debug.keystore` (`storePassword = "android"`, `keyAlias = "androiddebugkey"`, `keyPassword = "android"`). Because `debug.keystore` is excluded by `.gitignore`, and `debug.keystore.base64` was not present in the remote GitHub repository, the prior workflow step exited with `Error: Missing both debug.keystore and debug.keystore.base64 required by app/build.gradle.kts debugConfig.` without falling back to an ephemeral CI debug keystore.
+2. **Earlier `chmod +x gradlew` Path/Upload Mismatch:** `gradlew.bat` was absent locally until regenerated, and the remote repository either had the Android project in a subdirectory or omitted wrapper files during push/upload.
+3. **Earlier `setup-android@v3` License Failure & Missing SDK 36.1 Declaration:** `setup-android@v3` failed at `Review licenses that have not been accepted (y/N)?` after logging `Wrong version in preinstalled sdkmanager`, and `compileSdk 36` (`minorApiLevel = 1`) requires `platforms;android-36.1` and `build-tools;36.0.0`.
 
 ---
 
@@ -212,9 +212,9 @@ Review licenses that have not been accepted (y/N)?
 
 | File Changed | Purpose of Change |
 | :--- | :--- |
-| `gradlew`, `gradlew.bat`, `gradle/wrapper/gradle-wrapper.jar`, `gradle/wrapper/gradle-wrapper.properties` | Verified and regenerated complete Gradle `9.3.1` wrapper (`gradle wrapper --gradle-version 9.3.1 --distribution-type bin`), adding missing `gradlew.bat` alongside executable `gradlew` (`-rwxr-xr-x`) and valid `gradle-wrapper.jar` (`46,175` bytes). |
-| `.github/workflows/build.yml` | Added `locate-project` pre-flight step that detects the real Android project root (`settings.gradle.kts` / `settings.gradle` at `.` or up to depth 3), validates all required wrapper/build files with clear diagnostics, sets `working-directory` and artifact paths dynamically, uses preinstalled Android SDK (`yes \| sdkmanager --licenses` under subshell `set +o pipefail` + SDK 36.1 package install), verifies `./gradlew --version`, and runs `:app:testDebugUnitTest :app:assembleDebug`. |
-| `REPORT.md` | Updated audit report with wrapper status, full `--rerun-tasks` verification results, and CI/runtime status. |
+| `gradlew`, `gradlew.bat`, `gradle/wrapper/gradle-wrapper.jar`, `gradle/wrapper/gradle-wrapper.properties` | Verified and regenerated complete Gradle `9.3.1` wrapper (`gradle wrapper --gradle-version 9.3.1 --distribution-type bin`). |
+| `.github/workflows/build.yml` | Preserved `app/build.gradle.kts` `debugConfig` untouched and updated `Provision debug keystore for signingConfig` to follow strict precedence: (1) existing `debug.keystore`, (2) repo `debug.keystore.base64`, (3) optional `DEBUG_KEYSTORE_BASE64` GitHub Secret, (4) ephemeral CI PKCS12 keystore generated via `keytool -genkeypair` (`androiddebugkey` / `android`). Added `apksigner verify --verbose` to APK verification, `locate-project` root discovery/validation, preinstalled Android SDK + non-interactive license acceptance, and post-build cleanup. |
+| `REPORT.md` | Updated audit report with the keystore fix, `apksigner` verification, and CI status. |
 
 **Why `(set +o pipefail; yes | ...)` is used instead of `yes | ... || true`:**
 - GitHub Actions runs bash steps with `set -eo pipefail`. When `sdkmanager` completes and closes stdin, `yes` receives `SIGPIPE` (exit code `141`), which would falsely fail a `pipefail` pipeline.
@@ -233,7 +233,8 @@ Review licenses that have not been accepted (y/N)?
 | **JDK** | Temurin JDK `21` (`actions/setup-java@v4`) |
 | **Android SDK & Licenses** | Preinstalled SDK + `sdkmanager --licenses` + explicit `android-36` / `android-36.1` / `build-tools;36.0.0` / `platform-tools` install & verification |
 | **Gradle Build & Tests** | `gradle/actions/setup-gradle@v4`, `chmod +x gradlew`, `./gradlew --version --no-daemon`, `./gradlew :app:testDebugUnitTest :app:assembleDebug --no-daemon --stacktrace` |
-| **Signing & Secrets** | Restores `debug.keystore` from `debug.keystore.base64`; injects optional GitHub Secrets into `.env` without logging values |
+| **Signing & Secrets** | 4-tier debug keystore provisioning (`debug.keystore` -> `debug.keystore.base64` -> optional `DEBUG_KEYSTORE_BASE64` secret -> ephemeral `keytool` PKCS12 keystore); injects optional sports API secrets into `.env` without logging values |
+| **APK & Signature Verification** | Checks non-empty APK and verifies signature with `build-tools/36.0.0/apksigner verify --verbose` |
 | **Artifact Upload** | `actions/upload-artifact@v4` uploads `android-apk` (`<project_root>/app/build/outputs/apk/debug/app-debug.apk`, `if-no-files-found: error`) and `unit-test-reports` |
 
 ---
@@ -243,11 +244,11 @@ Review licenses that have not been accepted (y/N)?
 | Check | Command / Environment | Status | Details |
 | :--- | :--- | :--- | :--- |
 | **Gradle Wrapper Generation & Validation** | `gradle wrapper --gradle-version 9.3.1 --distribution-type bin` | **PASS (Local)** | Generated/verified all 4 wrapper files: `gradlew` (`8,618` B, `-rwxr-xr-x`), `gradlew.bat` (`2,896` B), `gradle-wrapper.jar` (`46,175` B), `gradle-wrapper.properties` (`9.3.1`). |
+| **Ephemeral Debug Keystore Generation** | `keytool -genkeypair -noprompt` (temp keystore in `/tmp`) | **PASS (Local)** | Verified PKCS12 2048-bit RSA keystore generation with alias `androiddebugkey` and password `android`, plus `keytool -list` check and cleanup. |
 | **SDK Manager & License Script** | `bash -eo pipefail` against `/opt/android/sdk` (`sdkmanager 12.0`) | **PASS (Local)** | Verified `--version` (`12.0`), `(set +o pipefail; yes \| sdkmanager --licenses)` exit code `0`, and presence of `licenses/android-sdk-license`, `platform-tools`, `platforms/android-36`, `platforms/android-36.1`, `build-tools/36.0.0`. |
-| **Debug Keystore Restore** | `base64 -d debug.keystore.base64` + `keytool -list` | **PASS (Local)** | Verified `debug.keystore.base64` decodes to a valid PKCS12 keystore with alias `androiddebugkey` matching `debugConfig`. |
-| **Clean Full Gradle Build & Tests** | `gradle :app:testDebugUnitTest :app:assembleDebug --no-daemon --rerun-tasks` | **PASS (Local)** | `BUILD SUCCESSFUL in 1m 9s` across all 48 executed tasks (`compile_applet` also succeeded). |
+| **Clean Full Gradle Build & Tests** | `gradle :app:testDebugUnitTest :app:assembleDebug --no-daemon` | **PASS (Local)** | `BUILD SUCCESSFUL` across all tasks (`compile_applet` also succeeded). |
 | **`PredictionEngineTest` & `ExampleUnitTest`** | Local JVM Unit Tests | **PASS (6/6)** | All 5 engine tests and 1 unit test passed; 2 UI tests in `ExampleRobolectricTest` were skipped (`@Ignore` for offline sandbox). |
-| **APK Generation** | `app/build/outputs/apk/debug/app-debug.apk` | **PASS (Local)** | Verified non-empty signed debug APK (`21,616,818` bytes / `21M`). |
+| **APK Generation & Signature** | `apksigner verify --verbose app/build/outputs/apk/debug/app-debug.apk` | **PASS (Local)** | Non-empty signed debug APK (`21,616,818` bytes / `21M`); verified APK Signature Scheme v2 (`Number of signers: 1`). |
 | **Artifact Upload & CI Run** | Remote GitHub Actions Runner | **NOT TESTED REMOTELY** | Workspace has no `.git` repository or GitHub remote/credentials configured, so changes must be pushed to GitHub to run CI remotely. |
 
 ---
