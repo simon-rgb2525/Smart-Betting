@@ -1,0 +1,101 @@
+name: Android CI - Build MatchIQ AI APK
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+    branches: [ main ]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-android-apk:
+    name: Build & Test Debug APK
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 21 (Temurin)
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Configure Gradle wrapper and cache
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Ensure Gradle wrapper is executable
+        run: chmod +x gradlew
+
+      - name: Provision debug keystore for signingConfig
+        run: |
+          if [ ! -f debug.keystore ]; then
+            if [ -f debug.keystore.base64 ]; then
+              base64 -d debug.keystore.base64 > debug.keystore
+              echo "Restored debug.keystore from debug.keystore.base64."
+            else
+              echo "::error::Missing both debug.keystore and debug.keystore.base64 required by app/build.gradle.kts debugConfig."
+              exit 1
+            fi
+          fi
+
+      - name: Configure optional API keys from GitHub Secrets
+        env:
+          FOOTBALL_DATA_API_KEY: ${{ secrets.FOOTBALL_DATA_API_KEY }}
+          API_FOOTBALL_KEY: ${{ secrets.API_FOOTBALL_KEY }}
+          THE_ODDS_API_KEY: ${{ secrets.THE_ODDS_API_KEY }}
+        run: |
+          : > .env
+          [ -n "$FOOTBALL_DATA_API_KEY" ] && printf 'FOOTBALL_DATA_API_KEY=%s\n' "$FOOTBALL_DATA_API_KEY" >> .env
+          [ -n "$API_FOOTBALL_KEY" ] && printf 'API_FOOTBALL_KEY=%s\n' "$API_FOOTBALL_KEY" >> .env
+          [ -n "$THE_ODDS_API_KEY" ] && printf 'THE_ODDS_API_KEY=%s\n' "$THE_ODDS_API_KEY" >> .env
+          if [ ! -s .env ]; then
+            rm -f .env
+            echo "No optional sports API secrets set; falling back to .env.example defaults."
+          else
+            echo "Injected configured sports API secrets into .env."
+          fi
+
+      - name: Run unit tests and build Debug APK
+        run: ./gradlew :app:testDebugUnitTest :app:assembleDebug --no-daemon --stacktrace
+
+      - name: Verify generated APK artifact
+        run: |
+          APK_PATH="app/build/outputs/apk/debug/app-debug.apk"
+          if [ ! -s "$APK_PATH" ]; then
+            echo "::error::Expected APK not found or empty at $APK_PATH"
+            exit 1
+          fi
+          ls -lh "$APK_PATH"
+
+      - name: Upload Debug APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: android-apk
+          path: app/build/outputs/apk/debug/app-debug.apk
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Upload unit test reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: unit-test-reports
+          path: app/build/reports/tests/testDebugUnitTest
+          if-no-files-found: ignore
+          retention-days: 14
+
+      - name: Clean up sensitive workspace files
+        if: always()
+        run: rm -f .env debug.keystore

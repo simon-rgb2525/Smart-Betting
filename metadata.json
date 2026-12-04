@@ -1,0 +1,6 @@
+{
+  "name": "MatchIQ AI",
+  "description": "AI-powered football analytics, probability modeling, value odds evaluation, and match simulation platform.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
