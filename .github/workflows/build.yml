@@ -23,6 +23,64 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
+      - name: Locate & validate Android project root and Gradle wrapper
+        id: locate-project
+        shell: bash
+        run: |
+          echo "Repository root: $(pwd)"
+          ls -la
+
+          if [ -f "settings.gradle.kts" ] || [ -f "settings.gradle" ]; then
+            PROJECT_ROOT="."
+          else
+            mapfile -t CANDIDATES < <(
+              find . -maxdepth 3 \
+                \( -path "*/.git" -o -path "*/.gradle" -o -path "*/build" \) -prune -o \
+                \( -name "settings.gradle.kts" -o -name "settings.gradle" \) -print \
+              | xargs -r -n1 dirname | sort -u
+            )
+            if [ "${#CANDIDATES[@]}" -eq 0 ]; then
+              echo "::error::Could not find settings.gradle.kts or settings.gradle anywhere within depth 3 of $(pwd)."
+              find . -maxdepth 3 -not -path '*/.git/*' | sort
+              exit 1
+            elif [ "${#CANDIDATES[@]}" -gt 1 ]; then
+              echo "::error::Found multiple Android project roots (${CANDIDATES[*]}). Configure PROJECT_ROOT explicitly."
+              exit 1
+            fi
+            PROJECT_ROOT="${CANDIDATES[0]}"
+          fi
+
+          echo "Detected Android project root: $PROJECT_ROOT"
+          ls -la "$PROJECT_ROOT"
+          if [ -d "$PROJECT_ROOT/gradle/wrapper" ]; then
+            ls -la "$PROJECT_ROOT/gradle/wrapper"
+          fi
+
+          MISSING=()
+          for REQUIRED_FILE in \
+            "$PROJECT_ROOT/gradlew" \
+            "$PROJECT_ROOT/gradle/wrapper/gradle-wrapper.properties" \
+            "$PROJECT_ROOT/gradle/wrapper/gradle-wrapper.jar"; do
+            if [ ! -s "$REQUIRED_FILE" ]; then
+              MISSING+=("$REQUIRED_FILE")
+            fi
+          done
+
+          if [ ! -f "$PROJECT_ROOT/build.gradle.kts" ] && [ ! -f "$PROJECT_ROOT/build.gradle" ]; then
+            MISSING+=("$PROJECT_ROOT/build.gradle.kts (or build.gradle)")
+          fi
+          if [ ! -f "$PROJECT_ROOT/app/build.gradle.kts" ] && [ ! -f "$PROJECT_ROOT/app/build.gradle" ]; then
+            MISSING+=("$PROJECT_ROOT/app/build.gradle.kts (or app/build.gradle)")
+          fi
+
+          if [ "${#MISSING[@]}" -gt 0 ]; then
+            echo "::error::Missing required Android/Gradle wrapper files in '$PROJECT_ROOT': ${MISSING[*]}"
+            echo "Hint: Ensure gradlew, gradlew.bat, gradle/wrapper/gradle-wrapper.properties, and gradle/wrapper/gradle-wrapper.jar are committed and pushed to GitHub."
+            exit 1
+          fi
+
+          echo "project_root=$PROJECT_ROOT" >> "$GITHUB_OUTPUT"
+
       - name: Set up JDK 21 (Temurin)
         uses: actions/setup-java@v4
         with:
@@ -74,13 +132,17 @@ jobs:
           test -d "$SDK_ROOT/platforms/android-36.1"
           test -d "$SDK_ROOT/build-tools/36.0.0"
 
-      - name: Configure Gradle wrapper and cache
+      - name: Configure Gradle caching and setup
         uses: gradle/actions/setup-gradle@v4
 
-      - name: Ensure Gradle wrapper is executable
-        run: chmod +x gradlew
+      - name: Verify and prepare Gradle wrapper
+        working-directory: ${{ steps.locate-project.outputs.project_root }}
+        run: |
+          chmod +x gradlew
+          ./gradlew --version --no-daemon
 
       - name: Provision debug keystore for signingConfig
+        working-directory: ${{ steps.locate-project.outputs.project_root }}
         run: |
           if [ ! -f debug.keystore ]; then
             if [ -f debug.keystore.base64 ]; then
@@ -93,6 +155,7 @@ jobs:
           fi
 
       - name: Configure optional API keys from GitHub Secrets
+        working-directory: ${{ steps.locate-project.outputs.project_root }}
         env:
           FOOTBALL_DATA_API_KEY: ${{ secrets.FOOTBALL_DATA_API_KEY }}
           API_FOOTBALL_KEY: ${{ secrets.API_FOOTBALL_KEY }}
@@ -110,9 +173,11 @@ jobs:
           fi
 
       - name: Run unit tests and build Debug APK
+        working-directory: ${{ steps.locate-project.outputs.project_root }}
         run: ./gradlew :app:testDebugUnitTest :app:assembleDebug --no-daemon --stacktrace
 
       - name: Verify generated APK artifact
+        working-directory: ${{ steps.locate-project.outputs.project_root }}
         run: |
           APK_PATH="app/build/outputs/apk/debug/app-debug.apk"
           if [ ! -s "$APK_PATH" ]; then
@@ -125,19 +190,20 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: android-apk
-          path: app/build/outputs/apk/debug/app-debug.apk
+          path: ${{ steps.locate-project.outputs.project_root }}/app/build/outputs/apk/debug/app-debug.apk
           if-no-files-found: error
           retention-days: 30
 
       - name: Upload unit test reports
-        if: always()
+        if: always() && steps.locate-project.outputs.project_root != ''
         uses: actions/upload-artifact@v4
         with:
           name: unit-test-reports
-          path: app/build/reports/tests/testDebugUnitTest
+          path: ${{ steps.locate-project.outputs.project_root }}/app/build/reports/tests/testDebugUnitTest
           if-no-files-found: ignore
           retention-days: 14
 
       - name: Clean up sensitive workspace files
-        if: always()
-        run: rm -f .env debug.keystore
+        if: always() && steps.locate-project.outputs.project_root != ''
+        run: |
+          rm -f "${{ steps.locate-project.outputs.project_root }}/.env" "${{ steps.locate-project.outputs.project_root }}/debug.keystore"

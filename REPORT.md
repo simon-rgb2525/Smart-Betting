@@ -202,9 +202,9 @@ Review licenses that have not been accepted (y/N)?
 ```
 
 **Confirmed Root Causes:**
-1. **Primary Failure (`setup-android@v3` License Prompt Failure):** `android-actions/setup-android@v3` already defaults `accept-android-sdk-licenses` to `true`, so it executed `/usr/local/lib/android/sdk/cmdline-tools/16.0/bin/sdkmanager --licenses` internally. However, when `sdkmanager` (v16.0) prompted `Review licenses that have not been accepted (y/N)?` for 7 of 8 unaccepted licenses, `setup-android@v3`'s internal stdin stream failed to satisfy all prompts, causing `sdkmanager --licenses` to terminate with a non-zero exit code during the step.
-2. **SDK Manager Version Mismatch & Redundant Download (`Wrong version in preinstalled sdkmanager`):** GitHub-hosted `ubuntu-latest` runners already preinstall the Android SDK at `/usr/local/lib/android/sdk` with `cmdline-tools/latest`. Because `setup-android@v3` checks for its hardcoded `cmdline-tools` revision (`16.0`), it treated the preinstalled `cmdline-tools/latest` as `"Wrong version in preinstalled sdkmanager"` and downloaded a second conflicting copy (`cmdline-tools/16.0`).
-3. **Missing Explicit SDK Package Declaration for `compileSdk 36.1`:** `app/build.gradle.kts` compiles against `compileSdk { version = release(36) { minorApiLevel = 1 } }` (`targetSdk = 36`), requiring `platforms;android-36`, `platforms;android-36.1`, `build-tools;36.0.0`, and `platform-tools`. The original workflow did not verify or pre-install these packages before invoking `./gradlew`.
+1. **Missing `gradlew` on GitHub Checkout / Path Mismatch (`chmod: cannot access 'gradlew': No such file or directory`):** In the local workspace, `gradlew`, `gradle/wrapper/gradle-wrapper.properties`, and `gradle/wrapper/gradle-wrapper.jar` exist at the root (`.`), while `gradlew.bat` was missing until regenerated (`gradle wrapper --gradle-version 9.3.1 --distribution-type bin`). On GitHub Actions, `chmod +x gradlew` fails when the Android project was pushed inside a subdirectory (while the workflow assumed `.`) or when `gradlew` / `gradle/wrapper/*` were omitted from the GitHub upload/commit.
+2. **Previous `setup-android@v3` License Prompt Failure:** `android-actions/setup-android@v3` defaults `accept-android-sdk-licenses` to `true`, but failed internally at `Review licenses that have not been accepted (y/N)?` for 7 of 8 unaccepted licenses after logging `Wrong version in preinstalled sdkmanager` and downloading a redundant `cmdline-tools/16.0` copy.
+3. **Missing Explicit SDK Package Declaration for `compileSdk 36.1`:** `app/build.gradle.kts` compiles against `compileSdk { version = release(36) { minorApiLevel = 1 } }` (`targetSdk = 36`), requiring `platforms;android-36`, `platforms;android-36.1`, `build-tools;36.0.0`, and `platform-tools` before Gradle runs.
 
 ---
 
@@ -212,8 +212,9 @@ Review licenses that have not been accepted (y/N)?
 
 | File Changed | Purpose of Change |
 | :--- | :--- |
-| `.github/workflows/build.yml` | Replaced `android-actions/setup-android@v3` with a deterministic shell step that resolves the preinstalled Android SDK (`/usr/local/lib/android/sdk`) and `cmdline-tools/latest/bin/sdkmanager`, exports `ANDROID_HOME`, `ANDROID_SDK_ROOT`, and `PATH`, accepts all SDK licenses non-interactively using `(set +o pipefail; yes | "$SDKMANAGER" --sdk_root="$SDK_ROOT" --licenses)`, explicitly installs `platform-tools`, `platforms;android-36`, `platforms;android-36.1`, and `build-tools;36.0.0`, and verifies license and package directories before Gradle runs. |
-| `REPORT.md` | Documented root-cause failure analysis, exact corrections implemented, local SDK/Gradle verification results, remaining blockers, and Section 8 status classification. |
+| `gradlew`, `gradlew.bat`, `gradle/wrapper/gradle-wrapper.jar`, `gradle/wrapper/gradle-wrapper.properties` | Verified and regenerated complete Gradle `9.3.1` wrapper (`gradle wrapper --gradle-version 9.3.1 --distribution-type bin`), adding missing `gradlew.bat` alongside executable `gradlew` (`-rwxr-xr-x`) and valid `gradle-wrapper.jar` (`46,175` bytes). |
+| `.github/workflows/build.yml` | Added `locate-project` pre-flight step that detects the real Android project root (`settings.gradle.kts` / `settings.gradle` at `.` or up to depth 3), validates all required wrapper/build files with clear diagnostics, sets `working-directory` and artifact paths dynamically, uses preinstalled Android SDK (`yes \| sdkmanager --licenses` under subshell `set +o pipefail` + SDK 36.1 package install), verifies `./gradlew --version`, and runs `:app:testDebugUnitTest :app:assembleDebug`. |
+| `REPORT.md` | Updated audit report with wrapper status, full `--rerun-tasks` verification results, and CI/runtime status. |
 
 **Why `(set +o pipefail; yes | ...)` is used instead of `yes | ... || true`:**
 - GitHub Actions runs bash steps with `set -eo pipefail`. When `sdkmanager` completes and closes stdin, `yes` receives `SIGPIPE` (exit code `141`), which would falsely fail a `pipefail` pipeline.
@@ -228,11 +229,12 @@ Review licenses that have not been accepted (y/N)?
 | **Triggers** | `push` (`main`), `pull_request` (`main`), `workflow_dispatch` |
 | **Permissions** | `contents: read` (least-privilege) |
 | **Runner** | `ubuntu-latest` |
+| **Project Discovery & Pre-flight** | Detects `settings.gradle(.kts)` root & validates `gradlew`, `gradle-wrapper.properties`, `gradle-wrapper.jar`, and `app/build.gradle(.kts)` |
 | **JDK** | Temurin JDK `21` (`actions/setup-java@v4`) |
 | **Android SDK & Licenses** | Preinstalled SDK + `sdkmanager --licenses` + explicit `android-36` / `android-36.1` / `build-tools;36.0.0` / `platform-tools` install & verification |
-| **Gradle Build & Tests** | `gradle/actions/setup-gradle@v4`, `chmod +x gradlew`, `./gradlew :app:testDebugUnitTest :app:assembleDebug --no-daemon --stacktrace` |
+| **Gradle Build & Tests** | `gradle/actions/setup-gradle@v4`, `chmod +x gradlew`, `./gradlew --version --no-daemon`, `./gradlew :app:testDebugUnitTest :app:assembleDebug --no-daemon --stacktrace` |
 | **Signing & Secrets** | Restores `debug.keystore` from `debug.keystore.base64`; injects optional GitHub Secrets into `.env` without logging values |
-| **Artifact Upload** | `actions/upload-artifact@v4` uploads `android-apk` (`app/build/outputs/apk/debug/app-debug.apk`, `if-no-files-found: error`) and `unit-test-reports` |
+| **Artifact Upload** | `actions/upload-artifact@v4` uploads `android-apk` (`<project_root>/app/build/outputs/apk/debug/app-debug.apk`, `if-no-files-found: error`) and `unit-test-reports` |
 
 ---
 
@@ -240,13 +242,13 @@ Review licenses that have not been accepted (y/N)?
 
 | Check | Command / Environment | Status | Details |
 | :--- | :--- | :--- | :--- |
-| **SDK Manager & License Script** | `bash -eo pipefail` against `/opt/android/sdk` (`sdkmanager 12.0`) | **PASS (Local)** | Verified `--version` (`12.0`), `(set +o pipefail; yes | sdkmanager --licenses)` exit code `0`, and presence of `licenses/android-sdk-license`, `platform-tools`, `platforms/android-36`, `platforms/android-36.1`, `build-tools/36.0.0`. |
+| **Gradle Wrapper Generation & Validation** | `gradle wrapper --gradle-version 9.3.1 --distribution-type bin` | **PASS (Local)** | Generated/verified all 4 wrapper files: `gradlew` (`8,618` B, `-rwxr-xr-x`), `gradlew.bat` (`2,896` B), `gradle-wrapper.jar` (`46,175` B), `gradle-wrapper.properties` (`9.3.1`). |
+| **SDK Manager & License Script** | `bash -eo pipefail` against `/opt/android/sdk` (`sdkmanager 12.0`) | **PASS (Local)** | Verified `--version` (`12.0`), `(set +o pipefail; yes \| sdkmanager --licenses)` exit code `0`, and presence of `licenses/android-sdk-license`, `platform-tools`, `platforms/android-36`, `platforms/android-36.1`, `build-tools/36.0.0`. |
 | **Debug Keystore Restore** | `base64 -d debug.keystore.base64` + `keytool -list` | **PASS (Local)** | Verified `debug.keystore.base64` decodes to a valid PKCS12 keystore with alias `androiddebugkey` matching `debugConfig`. |
-| **Gradle Configuration & Build** | `gradle :app:testDebugUnitTest :app:assembleDebug --no-daemon` | **PASS (Local)** | `BUILD SUCCESSFUL` across 48 tasks; `compile_applet` also succeeded. |
+| **Clean Full Gradle Build & Tests** | `gradle :app:testDebugUnitTest :app:assembleDebug --no-daemon --rerun-tasks` | **PASS (Local)** | `BUILD SUCCESSFUL in 1m 9s` across all 48 executed tasks (`compile_applet` also succeeded). |
 | **`PredictionEngineTest` & `ExampleUnitTest`** | Local JVM Unit Tests | **PASS (6/6)** | All 5 engine tests and 1 unit test passed; 2 UI tests in `ExampleRobolectricTest` were skipped (`@Ignore` for offline sandbox). |
 | **APK Generation** | `app/build/outputs/apk/debug/app-debug.apk` | **PASS (Local)** | Verified non-empty signed debug APK (`21,616,818` bytes / `21M`). |
-| **Artifact Upload Step** | `.github/workflows/build.yml` inspection | **NOT TESTED REMOTELY** | Configured via `actions/upload-artifact@v4` (`name: android-apk`, `if-no-files-found: error`), awaiting live GitHub Actions execution. |
-| **GitHub Actions Execution** | Remote GitHub Actions Runner | **NOT TESTED REMOTELY** | This workspace has no `.git` repository or GitHub remote/credentials configured, so changes could not be pushed or triggered on GitHub from here. |
+| **Artifact Upload & CI Run** | Remote GitHub Actions Runner | **NOT TESTED REMOTELY** | Workspace has no `.git` repository or GitHub remote/credentials configured, so changes must be pushed to GitHub to run CI remotely. |
 
 ---
 
